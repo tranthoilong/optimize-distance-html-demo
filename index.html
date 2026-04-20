@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="vi">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Optimal Route on OpenStreetMap</title>
+    <!-- Nhúng CSS của Leaflet và Leaflet Routing Machine -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <link rel="stylesheet" href="https://unpkg.com/leaflet-routing-machine@latest/dist/leaflet-routing-machine.css" />
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            font-family: Arial, sans-serif;
+        }
+
+        #map {
+            width: 100vw;
+            height: 100vh;
+        }
+
+        #controls {
+            position: absolute;
+            top: 20px;
+            left: 50px;
+            z-index: 1000;
+            background: white;
+            padding: 15px;
+            border-radius: 8px;
+            box-shadow: 0 4px 15px rgba(0, 0, 0, 0.2);
+            width: 350px;
+        }
+
+        .control-group {
+            margin-bottom: 15px;
+        }
+
+        .control-group label {
+            display: block;
+            margin-bottom: 5px;
+            font-weight: bold;
+            font-size: 14px;
+            color: #333;
+        }
+
+        .control-group textarea {
+            width: 100%;
+            padding: 8px;
+            box-sizing: border-box;
+            border: 1px solid #ccc;
+            border-radius: 4px;
+            resize: vertical;
+            font-family: monospace;
+        }
+
+        button {
+            width: 100%;
+            padding: 10px 20px;
+            cursor: pointer;
+            background: #28a745;
+            color: white;
+            border: none;
+            border-radius: 5px;
+            font-weight: bold;
+            font-size: 14px;
+            transition: background 0.3s;
+        }
+
+        button:hover {
+            background: #218838;
+        }
+
+        .hint {
+            font-size: 12px;
+            color: #555;
+            margin-top: 10px;
+            line-height: 1.4;
+        }
+    </style>
+</head>
+
+<body>
+
+    <div id="controls">
+        <div class="control-group">
+            <label>Nhập các điểm của bạn:</label>
+            <textarea id="points-list" rows="6"
+                placeholder="Mỗi dòng 1 tọa độ (Lat, Lng)&#10;Dòng đầu là Điểm Bắt Đầu&#10;Hệ thống tự sắp xếp đường tối ưu">
+21.028511, 105.804817
+21.045000, 105.820000
+21.015000, 105.815000
+21.038511, 105.814817</textarea>
+        </div>
+        <button onclick="calculateRoute()">Tính Toán Quãng Đường Tối Ưu</button>
+        <p class="hint">💡 <b>Mẹo:</b> Hoặc để nhập nhanh, bạn có thể <b>click trực tiếp lên bản đồ</b> để thêm điểm. Hệ
+            thống sẽ tự sắp xếp qua mọi điểm!</p>
+    </div>
+    <div id="map"></div>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="https://unpkg.com/leaflet-routing-machine@latest/dist/leaflet-routing-machine.js"></script>
+
+    <script>
+        // 1. Khởi tạo bản đồ
+        const map = L.map('map').setView([21.028511, 105.804817], 13);
+
+        // 2. Thêm lớp bản đồ từ OpenStreetMap
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            attribution: '© OpenStreetMap contributors',
+            maxZoom: 19
+        }).addTo(map);
+
+        let routingControl = null;
+        let markers = [];
+
+        // Hỗ trợ người dùng bằng cách cho phép ấn trực tiếp lên map để tự thêm tọa độ
+        map.on('click', function (e) {
+            let lat = e.latlng.lat.toFixed(6);
+            let lng = e.latlng.lng.toFixed(6);
+            let textarea = document.getElementById('points-list');
+            let currentText = textarea.value.trim();
+            if (currentText) {
+                textarea.value = currentText + "\n" + lat + ", " + lng;
+            } else {
+                textarea.value = lat + ", " + lng;
+            }
+        });
+
+        // Tính khoảng cách đường chim bay
+        function getDistance(p1, p2) {
+            const R = 6371;
+            const dLat = (p2.lat - p1.lat) * Math.PI / 180;
+            const dLon = (p2.lng - p1.lng) * Math.PI / 180;
+            const a =
+                Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+                Math.cos(p1.lat * Math.PI / 180) * Math.cos(p2.lat * Math.PI / 180) *
+                Math.sin(dLon / 2) * Math.sin(dLon / 2);
+            const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+            return R * c; // km
+        }
+
+        // Tính tổng độ dài của một tuyến route (dùng cho 2-Opt)
+        function routeDistance(pts) {
+            let d = 0;
+            for (let i = 0; i < pts.length - 1; i++) {
+                d += getDistance(pts[i], pts[i + 1]);
+            }
+            return d;
+        }
+
+        // Cải thiện tuyến đường bằng thuật toán 2-Opt Swap
+        function twoOpt(points) {
+            let bestRoute = [...points];
+            let improved = true;
+            while (improved) {
+                improved = false;
+                for (let i = 1; i < bestRoute.length - 1; i++) { // Bỏ qua điểm xuất phát (index 0)
+                    for (let k = i + 1; k < bestRoute.length; k++) {
+                        let newRoute = bestRoute.slice(0, i)
+                            .concat(bestRoute.slice(i, k + 1).reverse())
+                            .concat(bestRoute.slice(k + 1));
+
+                        if (routeDistance(newRoute) < routeDistance(bestRoute)) {
+                            bestRoute = newRoute;
+                            improved = true;
+                        }
+                    }
+                }
+            }
+            return bestRoute;
+        }
+
+        // Tìm thứ tự đường đi ngắn nhất (Nearest Neighbor + 2-Opt)
+        function optimizeRoute(points) {
+            if (points.length <= 2) return points;
+
+            let start = points[0];
+            let unvisited = points.slice(1); // Mọi điểm ngoài Start đều linh hoạt thứ tự
+
+            let current = start;
+            let initialOptimized = [current];
+
+            // 1. Phác thảo đường đi bằng Mạng lân cận gần nhất (Nearest Neighbor)
+            while (unvisited.length > 0) {
+                let nearestIdx = 0;
+                let minDistance = Infinity;
+
+                for (let i = 0; i < unvisited.length; i++) {
+                    const dist = getDistance(current, unvisited[i]);
+                    if (dist < minDistance) {
+                        minDistance = dist;
+                        nearestIdx = i;
+                    }
+                }
+
+                current = unvisited[nearestIdx];
+                initialOptimized.push(current);
+                unvisited.splice(nearestIdx, 1);
+            }
+
+            // 2. Chạy 2-Opt để phá vỡ các đường giao nhau và tìm cấu trúc đường đi tối ưu hơn nữa
+            return twoOpt(initialOptimized);
+        }
+
+        // Tự động phân tích giá trị tọa độ từ Text Area
+        function parseTextarea(text) {
+            let lines = text.split('\n');
+            let pts = [];
+            for (let line of lines) {
+                let ln = line.trim();
+                if (!ln) continue;
+                let parts = ln.split(',');
+                if (parts.length >= 2) {
+                    let lat = parseFloat(parts[0].trim());
+                    let lng = parseFloat(parts[1].trim());
+                    if (!isNaN(lat) && !isNaN(lng)) {
+                        pts.push(L.latLng(lat, lng));
+                    }
+                }
+            }
+            return pts;
+        }
+
+        function calculateRoute() {
+            // Xóa rác, lộ trình cũ...
+            if (routingControl) {
+                map.removeControl(routingControl);
+                routingControl = null;
+            }
+            markers.forEach(m => map.removeLayer(m));
+            markers = [];
+
+            let text = document.getElementById('points-list').value;
+            let allPoints = parseTextarea(text);
+
+            if (allPoints.length <= 1) {
+                alert('Vui lòng nhập ít nhất 2 tọa độ để tính đường đi');
+                return;
+            }
+
+            // Tối ưu các điểm: điểm đầu cố định, tất cả các điểm sau được xáo trộn để tìm đường ngắn nhất
+            const optimizedPoints = optimizeRoute(allPoints);
+
+            // Gắn Marker DỰA TRÊN THỨ TỰ ĐÃ TỐI ƯU
+            optimizedPoints.forEach((p, index) => {
+                let desc = "";
+                let seqNum = index + 1;
+                let bgColor = "#007bff"; // Màu xanh dương cho đoạn giữa
+
+                if (index === 0) {
+                    desc = "<b>📍 Điểm Xuất Phát (1)</b>";
+                    bgColor = "#28a745"; // Màu xanh lá cho điểm bắt đầu
+                } else if (index === optimizedPoints.length - 1) {
+                    desc = `<b>🏁 Điểm Kết Thúc (${seqNum})</b>`;
+                    bgColor = "#dc3545"; // Màu đỏ cho điểm kết thúc
+                } else {
+                    desc = `<b>🚗 Trạm đi qua (${seqNum})</b>`;
+                }
+
+                // Tạo custom HTML Marker để hiển thị số thứ tự thẳng lên bản đồ
+                let customIcon = L.divIcon({
+                    className: 'custom-number-marker',
+                    html: `<div style="background-color: ${bgColor}; color: white; width: 26px; height: 26px; display: flex; justify-content: center; align-items: center; border-radius: 50%; border: 2px solid white; font-weight: bold; font-size: 14px; box-shadow: 0 2px 5px rgba(0,0,0,0.5);">${seqNum}</div>`,
+                    iconSize: [30, 30],
+                    iconAnchor: [15, 15],
+                    popupAnchor: [0, -15]
+                });
+
+                let marker = L.marker(p, { icon: customIcon }).addTo(map).bindPopup(desc);
+                markers.push(marker);
+            });
+
+            map.fitBounds(L.latLngBounds(optimizedPoints), { padding: [50, 50] });
+
+            // Gửi dữ liệu tới OSRM Routing Machine để tính quãng đường dài nhất/ngắn nhất và thời gian
+            routingControl = L.Routing.control({
+                waypoints: optimizedPoints,
+                routeWhileDragging: false,
+                addWaypoints: false,
+                show: true,
+                lineOptions: {
+                    styles: [{ color: '#0056b3', opacity: 0.8, weight: 6 }]
+                },
+                createMarker: function () { return null; },
+                router: L.Routing.osrmv1({
+                    serviceUrl: 'https://router.project-osrm.org/route/v1'
+                })
+            }).on('routingerror', function (e) {
+                console.error(e);
+                alert('Có lỗi tải đường đi từ máy chủ! (Máy chủ quá tải hoặc không thể kết nối)');
+            }).addTo(map);
+        }
+
+        // Chạy lần đầu
+        calculateRoute();
+
+    </script>
+</body>
+
+</html>
